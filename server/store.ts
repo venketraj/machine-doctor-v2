@@ -34,6 +34,14 @@ export interface WorkOrderRecord {
   created_at: string;
   technician?: string;
   loto_confirmed: boolean;
+  /** Same key on a retry means the same work order (no duplicates). */
+  idempotency_key?: string;
+  /** Where the work order lives: "mock" (this store) or a live CMMS such as "maintainx". */
+  cmms_provider?: string;
+  cmms_id?: string;
+  cmms_url?: string;
+  /** synced = in the live CMMS; queued = CMMS unreachable, will retry; local = mock only. */
+  cmms_sync?: "synced" | "queued" | "local";
 }
 
 export interface DebriefRecord {
@@ -261,7 +269,12 @@ export class Store {
     priority: WorkOrderRecord["priority"];
     technician?: string;
     loto_confirmed: boolean;
+    idempotency_key?: string;
   }): WorkOrderRecord {
+    if (input.idempotency_key) {
+      const existing = this.findWorkOrderByKey(input.idempotency_key);
+      if (existing) return existing;
+    }
     const woId = `WO-${String(this.nextWoNumber).padStart(4, "0")}`;
     this.nextWoNumber += 1;
     const record: WorkOrderRecord = {
@@ -274,10 +287,27 @@ export class Store {
       created_at: new Date().toISOString(),
       technician: input.technician || "Field Technician",
       loto_confirmed: input.loto_confirmed,
+      idempotency_key: input.idempotency_key,
     };
     this.workOrders.push(record);
     this.writeJsonSafe("work_orders.json", this.workOrders);
     return record;
+  }
+
+  findWorkOrderByKey(key: string): WorkOrderRecord | undefined {
+    return this.workOrders.find((w) => w.idempotency_key === key);
+  }
+
+  /** Record where a local work order was synced to (or that it is queued for sync). */
+  updateWorkOrderCmms(
+    woId: string,
+    patch: Pick<WorkOrderRecord, "cmms_provider" | "cmms_id" | "cmms_url" | "cmms_sync">
+  ): WorkOrderRecord | undefined {
+    const wo = this.workOrders.find((w) => w.wo_id === woId);
+    if (!wo) return undefined;
+    Object.assign(wo, patch);
+    this.writeJsonSafe("work_orders.json", this.workOrders);
+    return wo;
   }
 
   listDebriefs(): DebriefRecord[] {

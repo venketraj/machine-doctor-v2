@@ -26,6 +26,7 @@ import { metricsBus } from "./server/metrics.ts";
 import { getStageCard } from "./server/prompts.ts";
 import { ragEngine } from "./server/rag.ts";
 import { Store, store } from "./server/store.ts";
+import { cmms } from "./server/cmms/index.ts";
 
 // Per-IP rate limiter for WebSocket sessions
 const ipSessionTimestamps = new Map<string, number[]>();
@@ -56,6 +57,11 @@ async function startServer() {
       knowledgeStats: ragEngine.getKnowledgeStats(),
       hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
     });
+  });
+
+  // CMMS integration status: provider, per-call latency p50/p95, fallbacks, queued work orders
+  app.get("/api/cmms/status", (_req, res) => {
+    res.json({ ...cmms.getStats(), recent: cmms.getLog(20), outbox: cmms.getOutbox().map((i) => ({ key: i.wo.idempotencyKey, machine: i.wo.machineId, queuedAt: i.queuedAt, attempts: i.attempts, lastError: i.lastError })) });
   });
 
   // Supervisor & metrics snapshot (JSON or Markdown table)

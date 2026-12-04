@@ -1,5 +1,6 @@
 import { Behavior, FunctionDeclaration, Type } from "@google/genai";
-import { SessionGuard } from "./guard.ts";
+import { cmms } from "./cmms/index.ts";
+import { hashToolArgs, SessionGuard } from "./guard.ts";
 import { metricsBus } from "./metrics.ts";
 import { SessionStage } from "./prompts.ts";
 import { ragEngine } from "./rag.ts";
@@ -204,7 +205,7 @@ export async function executeToolCall(
     } else if (name === "check_spare_parts_inventory") {
       const partQuery = String(args.part_query || "");
       const machineId = args.machine_id ? String(args.machine_id) : undefined;
-      const matches = store.findParts(partQuery, machineId);
+      const matches = await cmms.findParts(partQuery, machineId);
 
       if (matches.length === 0) {
         status = "no_match";
@@ -215,11 +216,16 @@ export async function executeToolCall(
         };
       } else {
         const primary = matches[0];
-        summary = `${primary.part_no}: stock ${primary.stock}, bin ${primary.bin}`;
+        const fromFallback = primary.source === "fallback";
+        summary = `${primary.partNo}: stock ${primary.stock}, bin ${primary.bin} [${cmms.provider}${fromFallback ? " offline snapshot" : ""}]`;
         responsePayload = {
           status: "ok",
+          source: fromFallback ? "offline_snapshot" : cmms.provider,
+          ...(fromFallback
+            ? { note: "Live CMMS did not answer in time. These numbers are from the last local snapshot; tell the technician to confirm at the store." }
+            : {}),
           parts: matches.slice(0, 3).map((p) => ({
-            part_no: p.part_no,
+            part_no: p.partNo,
             name: p.name,
             stock: p.stock,
             bin: p.bin,
@@ -259,17 +265,55 @@ export async function executeToolCall(
           : [];
         const priority = (args.priority as "low" | "medium" | "high" | "emergency_stop") || "medium";
 
+        // Same session + same confirmed arguments = same key, so a retry never duplicates.
+        const idempotencyKey = `md-${sessionId}-${hashToolArgs(args)}`;
         const wo = store.createWorkOrder({
           machine_id: machineId,
           fault_summary: faultSummary,
           parts_needed: partsNeeded,
           priority,
           loto_confirmed: guard.lotoConfirmed,
+          idempotency_key: idempotencyKey,
         });
+
+        // Push to the live CMMS (MaintainX etc.). Mock mode keeps the local record only.
+        let cmmsNote = "";
+        if (cmms.provider === "mock") {
+          store.updateWorkOrderCmms(wo.wo_id, { cmms_provider: "mock", cmms_id: wo.wo_id, cmms_sync: "local" });
+        } else {
+          try {
+            const res = await cmms.createWorkOrder({
+              machineId: wo.machine_id,
+              faultSummary,
+              partsNeeded,
+              priority,
+              lotoConfirmed: guard.lotoConfirmed,
+              confirmedVia: check.confirmedVia,
+              technician: wo.technician,
+              idempotencyKey,
+            });
+            store.updateWorkOrderCmms(wo.wo_id, {
+              cmms_provider: res.provider,
+              cmms_id: res.status === "queued" ? undefined : res.id,
+              cmms_url: res.url,
+              cmms_sync: res.status === "queued" ? "queued" : "synced",
+            });
+            cmmsNote =
+              res.status === "queued"
+                ? ` ${res.provider} is not reachable right now; the work order is saved and will sync automatically.`
+                : ` Synced to ${res.provider} as #${res.id}.`;
+          } catch (err) {
+            // CMMS refused it (bad key or bad input): the local order stands, flag it for the supervisor.
+            store.updateWorkOrderCmms(wo.wo_id, { cmms_provider: cmms.provider, cmms_sync: "local" });
+            cmmsNote = ` Could not sync to ${cmms.provider}: ${(err as Error).message.slice(0, 120)}. Saved locally; supervisor must enter it manually.`;
+          }
+        }
+
         summary =
-          check.confirmedVia === "verbal_readback"
+          (check.confirmedVia === "verbal_readback"
             ? `Created ${wo.wo_id} (${wo.machine_id}, ${wo.priority}) [confirmed_via: verbal_readback]`
-            : `Created ${wo.wo_id} (${wo.machine_id}, ${wo.priority})`;
+            : `Created ${wo.wo_id} (${wo.machine_id}, ${wo.priority})`) +
+          (wo.cmms_sync === "synced" ? ` -> ${wo.cmms_provider} #${wo.cmms_id}` : wo.cmms_sync === "queued" ? " -> CMMS queued" : "");
         metricsBus.emitWorkOrder(wo);
         callbacks?.onWorkOrderCreated?.(wo);
         callbacks?.onStageHint?.("DEBRIEF", { machineId: wo.machine_id });
@@ -279,7 +323,8 @@ export async function executeToolCall(
           wo_id: wo.wo_id,
           machine_id: wo.machine_id,
           priority: wo.priority,
-          message: `Work order ${wo.wo_id} created and supervisor dashboard updated.`,
+          cmms: { provider: wo.cmms_provider, id: wo.cmms_id, sync: wo.cmms_sync },
+          message: `Work order ${wo.wo_id} created and supervisor dashboard updated.${cmmsNote}`,
         };
       }
     } else if (name === "ingest_technician_debrief") {
@@ -335,6 +380,14 @@ export async function executeToolCall(
           alarm_code: alarmCode,
           text: formattedText,
         });
+
+        // Attach the debrief to the machine's latest live work order as a comment (best effort).
+        const latestSynced = store
+          .listWorkOrders()
+          .find((w) => w.machine_id === machineId && w.cmms_sync === "synced" && w.cmms_id && w.cmms_provider !== "mock");
+        if (latestSynced?.cmms_id) {
+          cmms.addNote(latestSynced.cmms_id, `Technician debrief ${debrief.debrief_id}:\n${formattedText}`).catch(() => undefined);
+        }
 
         summary = `Saved debrief ${debrief.debrief_id} (${machineId}, alarm ${alarmCode})`;
         metricsBus.emitDebrief(debrief);
