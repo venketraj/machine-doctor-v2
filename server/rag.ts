@@ -473,12 +473,16 @@ class RagEngine {
       return {
         chunk,
         score: Number(Math.min(0.99, baseScore).toFixed(3)),
+        // Rank on the unclamped score: several pages can saturate the 0.99 display cap,
+        // and the alarm-code page must still win over a generic overview page.
+        // Manual pages for the exact alarm rank first (page-cited OEM procedure), technician notes next.
+        rawScore: baseScore + (chunk.source === "manual" && alarmMatched ? 0.1 : 0),
         lex,
         alarmMatched,
       };
     });
 
-    scored.sort((a, b) => b.score - a.score);
+    scored.sort((a, b) => b.rawScore - a.rawScore);
     const top = scored.slice(0, k);
     const best = top[0];
 

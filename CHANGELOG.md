@@ -1,5 +1,13 @@
 # Changelog
 
+## V5.0 — Judges' feedback: live CMMS, RNNoise, latency proof, Cloud Logging
+- Pluggable `CmmsAdapter` with live **MaintainX** integration (idempotent work orders, 2 s timeout, read fallback, write outbox) and the mock kept for offline demos.
+- **RNNoise** (WASM, on-device) in the mic chain with ON/OFF switch; factory noise now mixed into the mic; adaptive client speech gate.
+- Reply latency tagged by noise condition with tool vs model time; per-condition table in the metrics export.
+- Structured JSON logs for Google Cloud Logging + log-based latency metrics (`ops/`).
+- Fixed RAG ranking so alarm 2001 cites manual pages 12/13 first.
+- See `AI_STUDIO_HANDOFF.md` and `docs/TEST_REPORT.md`.
+
 ## V4.0 — Safety Polish, 10-Language Copilot, Document Upload & Machine Vitals Theme
 - **Part A — Safety & UX Fixes**:
   - Updated live safety monitor (`detectUnsafeOutputBeforeLoto`) to evaluate complete sentences only, exempt multilingual LOTO instruction/question sentences, require verb + object pairs for physical-step blocks, ignore `[SAFETY OVERRIDE]` turns, and enforce an 8 s intervention cooldown.

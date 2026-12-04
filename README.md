@@ -4,6 +4,10 @@ Hands-free multilingual voice, vision, and document maintenance copilot for fact
 
 > **Synthetic Data Notice:** All machine records (`VMC-2`, `VMC-3`, `IM-1`), spare parts inventory, work orders, and seed maintenance manuals (`ACME-VMC-850`, `APEX-IM-150`, `PLANT-SAFETY-SOP`) in `data/` are synthetic prototype datasets.
 
+## V5 (judges' feedback) — start here
+Read **[AI_STUDIO_HANDOFF.md](AI_STUDIO_HANDOFF.md)** (single AI Studio prompt, setup, acceptance benchmarks, recording protocol) and **[docs/TEST_REPORT.md](docs/TEST_REPORT.md)**.
+Live CMMS: [docs/CMMS.md](docs/CMMS.md) · RNNoise + latency + logging: [docs/FEEDBACK_ALIGNMENT.md](docs/FEEDBACK_ALIGNMENT.md), [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
+
 ## Supported Languages (10 Modes + Auto)
 
 Language availability follows Google's official Gemini Live API language support table (which lists Tamil, Hindi, Telugu, Bengali, Marathi, and English (India) across audio models, and Kannada, Malayalam, Odia, Gujarati, Punjabi, and Urdu on 3.x audio models). Assamese is not listed in the Gemini Live API table and is intentionally omitted.
@@ -53,7 +57,7 @@ Express + ws Server (server.ts)
 - **Live Voice & Vision**: `gemini-3.8-live` via `@google/genai` (`v1beta` Gemini API key by default, or Vertex AI when `USE_VERTEX=true`)
 - **Document & PDF Analysis / Manual Extraction (`TEXT_MODEL`)**: `gemini-4-hydrogen`
 - **Embeddings (`EMBED_MODEL`)**: `gemini-embedding-2` cached in `.cache/embeddings.json`
-- **Persistence**: In-memory store persisted to `data/runtime/*.json` (Firestore is not used)
+- **Persistence**: In-memory store persisted to `data/runtime/*.json` (Firestore is not used; parts and work orders live in the CMMS via `server/cmms`)
 
 ## Run Locally
 
