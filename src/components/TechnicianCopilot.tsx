@@ -37,6 +37,7 @@ import {
 import { getUiStrings } from "../i18n/strings";
 import { int16BufferToBase64, Pcm24kPlayer } from "../lib/audioClient";
 import { FactoryNoiseBed } from "../lib/noiseGenerator";
+import { AdaptiveSpeechGate, buildMicChain, MIC_SAMPLE_RATE, MicChain } from "../lib/micChain";
 import {
   CitationItem,
   ConnectionStatus,
@@ -317,6 +318,13 @@ export const TechnicianCopilot: React.FC<Props> = ({
 
   // Demo factory noise bed
   const [noiseOn, setNoiseOn] = useState(false);
+  // RNNoise on-device noise suppression (on by default; switch off for the A/B demo)
+  const [rnnoiseOn, setRnnoiseOn] = useState(true);
+  const [rnnoiseReady, setRnnoiseReady] = useState<boolean | null>(null);
+  const rnnoiseOnRef = useRef(true);
+  const noiseOnRef = useRef(false);
+  const micChainRef = useRef<MicChain | null>(null);
+  const speechGateRef = useRef(new AdaptiveSpeechGate());
 
   // Refs for 60fps audio & cleanup without frame-by-frame React state updates
   const wsRef = useRef<WebSocket | null>(null);
@@ -507,6 +515,10 @@ export const TechnicianCopilot: React.FC<Props> = ({
       }
       workletNodeRef.current = null;
     }
+    if (micChainRef.current) {
+      micChainRef.current.dispose();
+      micChainRef.current = null;
+    }
     if (inputAudioCtxRef.current && inputAudioCtxRef.current.state !== "closed") {
       void inputAudioCtxRef.current.close();
       inputAudioCtxRef.current = null;
@@ -623,6 +635,15 @@ export const TechnicianCopilot: React.FC<Props> = ({
     }
   }, [language]);
 
+  // Tell the server which noise condition each latency sample was measured under
+  const sendAudioConditions = useCallback((ready?: boolean) => {
+    if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+    const rnnoiseActive = rnnoiseOnRef.current && (ready ?? micChainRef.current?.rnnoiseReady ?? false);
+    wsRef.current.send(
+      JSON.stringify({ type: "audio_conditions", rnnoise: rnnoiseActive, injectedNoise: noiseOnRef.current })
+    );
+  }, []);
+
   // Attach AudioWorklet 16 kHz PCM16 capture onto an already-resumed AudioContext
   const attachMicrophoneWorklet = useCallback(
     async (inputCtx: AudioContext) => {
@@ -633,7 +654,8 @@ export const TechnicianCopilot: React.FC<Props> = ({
       const micPromise = navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
-          noiseSuppression: true,
+          // Browser suppression only when RNNoise is off, so A/B compares Chrome NS vs RNNoise
+          noiseSuppression: !rnnoiseOnRef.current,
           autoGainControl: true,
         },
       });
@@ -656,6 +678,13 @@ export const TechnicianCopilot: React.FC<Props> = ({
       }
 
       const source = inputCtx.createMediaStreamSource(stream);
+      const chain = await buildMicChain(inputCtx, source, {
+        rnnoise: rnnoiseOnRef.current,
+        injectNoise: noiseOnRef.current,
+      });
+      micChainRef.current = chain;
+      setRnnoiseReady(chain.rnnoiseReady);
+      sendAudioConditions(chain.rnnoiseReady);
       const workletNode = new AudioWorkletNode(inputCtx, "pcm-capture-processor");
       workletNodeRef.current = workletNode;
 
@@ -668,7 +697,7 @@ export const TechnicianCopilot: React.FC<Props> = ({
         const { pcmBuffer, rms } = e.data;
         micLevelRef.current = Math.min(1, rms * 4.2);
 
-        if (rms > 0.015) {
+        if (speechGateRef.current.isSpeech(rms)) {
           speakingSpeechRef.current = true;
           if (silenceTimeoutRef.current) {
             window.clearTimeout(silenceTimeoutRef.current);
@@ -688,7 +717,7 @@ export const TechnicianCopilot: React.FC<Props> = ({
         wsRef.current.send(JSON.stringify({ type: "audio", data: b64 }));
       };
 
-      source.connect(workletNode);
+      chain.output.connect(workletNode);
       workletNode.connect(muteGain);
       muteGain.connect(inputCtx.destination);
       setTextOnlyMode(false);
@@ -700,7 +729,7 @@ export const TechnicianCopilot: React.FC<Props> = ({
   const retryMic = useCallback(async () => {
     setErrorMsg(null);
     // Synchronous AudioContext creation inside click handler
-    const inputCtx = new AudioContext();
+    const inputCtx = new AudioContext({ sampleRate: MIC_SAMPLE_RATE });
     inputAudioCtxRef.current = inputCtx;
     if (inputCtx.state === "suspended") {
       void inputCtx.resume();
@@ -756,7 +785,7 @@ export const TechnicianCopilot: React.FC<Props> = ({
       let preInputCtx: AudioContext | null = null;
       if (!preferTextOnly) {
         try {
-          preInputCtx = new AudioContext();
+          preInputCtx = new AudioContext({ sampleRate: MIC_SAMPLE_RATE });
           if (preInputCtx.state === "suspended") {
             void preInputCtx.resume();
           }
@@ -1665,13 +1694,26 @@ export const TechnicianCopilot: React.FC<Props> = ({
 
   const toggleNoiseBed = () => {
     if (!noiseRef.current) noiseRef.current = new FactoryNoiseBed();
-    if (noiseOn) {
-      noiseRef.current.stop();
-      setNoiseOn(false);
-    } else {
-      noiseRef.current.start();
-      setNoiseOn(true);
-    }
+    const next = !noiseOn;
+    if (next) noiseRef.current.start();
+    else noiseRef.current.stop();
+    noiseOnRef.current = next;
+    // Also mix the noise INTO the mic so Gemini really hears it (echo cancellation removes speaker playback)
+    micChainRef.current?.setInjectedNoise(next);
+    setNoiseOn(next);
+    sendAudioConditions();
+  };
+
+  const toggleRnnoise = () => {
+    const next = !rnnoiseOn;
+    rnnoiseOnRef.current = next;
+    micChainRef.current?.setRnnoise(next);
+    // Hand noise suppression back to the browser when RNNoise is off
+    micStreamRef.current
+      ?.getAudioTracks()
+      .forEach((t) => void t.applyConstraints({ echoCancellation: true, autoGainControl: true, noiseSuppression: !next }).catch(() => undefined));
+    setRnnoiseOn(next);
+    sendAudioConditions();
   };
 
   const openCitationDrawer = async (cite: CitationItem) => {
@@ -1987,6 +2029,25 @@ export const TechnicianCopilot: React.FC<Props> = ({
                 )}
               </h1>
             </div>
+
+            {/* RNNoise on/off (A/B under factory noise) */}
+            <button
+              type="button"
+              onClick={toggleRnnoise}
+              aria-pressed={rnnoiseOn}
+              title={
+                rnnoiseReady === false
+                  ? "RNNoise could not load in this browser; using browser noise suppression"
+                  : "On-device RNNoise noise suppression"
+              }
+              className={`hud-btn min-h-[44px] px-3 py-1.5 rounded-full border text-xs font-mono inline-flex items-center gap-2 shrink-0 ${
+                rnnoiseOn && rnnoiseReady !== false
+                  ? "border-[#10B981] bg-[#10B981]/15 text-[#10B981]"
+                  : "border-[var(--hud-border)] bg-[var(--hud-chip-bg)] text-[var(--hud-text-secondary)]"
+              }`}
+            >
+              <span>RNNoise {rnnoiseReady === false ? "N/A" : rnnoiseOn ? "ON" : "OFF"}</span>
+            </button>
 
             {/* Demo Noise Pill */}
             <button

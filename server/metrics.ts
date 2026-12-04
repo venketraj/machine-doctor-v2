@@ -12,6 +12,18 @@ export interface TurnLatencySample {
   replyLatencyMs: number;
   hadToolCall: boolean;
   latency_source: LatencySource;
+  /** Mic condition: clean / noise_browser_ns / noise_rnnoise / clean_rnnoise */
+  noise?: NoiseCondition;
+  /** Of replyLatencyMs, time spent in our tool code (RAG, CMMS). */
+  toolMs?: number;
+}
+
+export type NoiseCondition = "clean" | "clean_rnnoise" | "noise_browser_ns" | "noise_rnnoise";
+
+export function noiseCondition(c?: { rnnoise: boolean; injectedNoise: boolean }): NoiseCondition {
+  if (!c) return "clean";
+  if (c.injectedNoise) return c.rnnoise ? "noise_rnnoise" : "noise_browser_ns";
+  return c.rnnoise ? "clean_rnnoise" : "clean";
 }
 
 export interface TokenBreakdown {
@@ -145,7 +157,8 @@ class MetricsBus extends EventEmitter {
     sessionId: string,
     replyLatencyMs: number,
     hadToolCall: boolean,
-    latencySource: LatencySource = "transcription"
+    latencySource: LatencySource = "transcription",
+    conditions?: { rnnoise: boolean; injectedNoise: boolean; toolMs?: number }
   ) {
     const clamped = Math.max(25, Math.min(20000, Math.round(replyLatencyMs)));
     const sample: TurnLatencySample = {
@@ -154,6 +167,8 @@ class MetricsBus extends EventEmitter {
       replyLatencyMs: clamped,
       hadToolCall,
       latency_source: latencySource,
+      noise: noiseCondition(conditions),
+      toolMs: conditions?.toolMs !== undefined ? Math.round(conditions.toolMs) : undefined,
     };
     this.latencies.unshift(sample);
     if (this.latencies.length > 500) this.latencies.length = 500;
@@ -322,6 +337,7 @@ class MetricsBus extends EventEmitter {
       visionReplyP50Ms: percentile(photoSamples, 50),
       visionTurnCount: photoSamples.length,
       turnCount: allSamples.length,
+      noiseBreakdown: this.getNoiseBreakdown(),
       totalCostInr: Number(totalCostInr.toFixed(2)),
       avgCostInr,
       sessions: sessionsList.slice(0, 20),
@@ -333,6 +349,50 @@ class MetricsBus extends EventEmitter {
       machines: store.listMachines(),
       recentLatencies: voiceLatencies.slice(0, 20),
     };
+  }
+
+  /** Latency by microphone condition: the RNNoise A/B evidence for the deck. */
+  getNoiseBreakdown() {
+    const order: NoiseCondition[] = ["clean", "clean_rnnoise", "noise_browser_ns", "noise_rnnoise"];
+    return order.map((noise) => {
+      const rows = this.latencies.filter((l) => l.latency_source !== "photo" && (l.noise ?? "clean") === noise);
+      const ms = rows.map((r) => r.replyLatencyMs).sort((a, b) => a - b);
+      const model = rows.map((r) => r.replyLatencyMs - (r.toolMs ?? 0)).sort((a, b) => a - b);
+      return {
+        noise,
+        turns: rows.length,
+        p50Ms: percentile(ms, 50),
+        p95Ms: percentile(ms, 95),
+        modelOnlyP50Ms: percentile(model, 50),
+        underOneSecondPct: rows.length ? Math.round((100 * rows.filter((r) => r.replyLatencyMs < 1000).length) / rows.length) : 0,
+      };
+    });
+  }
+
+  private noiseLatencyTable(): string[] {
+    const label: Record<NoiseCondition, string> = {
+      clean: "Quiet room, browser NS",
+      clean_rnnoise: "Quiet room, RNNoise",
+      noise_browser_ns: "Factory noise, browser NS only",
+      noise_rnnoise: "Factory noise, RNNoise",
+    };
+    const lines = [
+      `## Reply Latency by Noise Condition`,
+      ``,
+      `Measured server-side from end of speech to first audio byte from Gemini Live. "Model only" subtracts our tool time (RAG, CMMS).`,
+      ``,
+      `| Condition | Turns | p50 | p95 | Model-only p50 | Under 1 s |`,
+      `| --- | --- | --- | --- | --- | --- |`,
+    ];
+    for (const r of this.getNoiseBreakdown()) {
+      lines.push(
+        r.turns
+          ? `| ${label[r.noise]} | ${r.turns} | ${r.p50Ms} ms | ${r.p95Ms} ms | ${r.modelOnlyP50Ms} ms | ${r.underOneSecondPct}% |`
+          : `| ${label[r.noise]} | 0 | TO MEASURE | — | — | — |`
+      );
+    }
+    lines.push(``);
+    return lines;
   }
 
   getMarkdownReport(): string {
@@ -363,6 +423,7 @@ class MetricsBus extends EventEmitter {
       `| Avg cost per call | ${snap.sessions.length > 0 ? `₹${snap.avgCostInr.toFixed(2)}` : "TO MEASURE"} |`,
       `| Total cost | ₹${snap.totalCostInr.toFixed(2)} |`,
       ``,
+      ...this.noiseLatencyTable(),
       `## Tool Latency`,
       ``,
       `| Tool | Calls | Avg Latency (ms) |`,

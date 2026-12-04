@@ -1,4 +1,5 @@
 import dotenv from "dotenv";
+import { errMessage, log } from "./server/log.ts";
 dotenv.config();
 
 import express from "express";
@@ -605,14 +606,16 @@ async function startServer() {
   }
 
   server.listen(CONFIG.port, "0.0.0.0", () => {
-    console.log(
-      `[Machine Doctor] Server listening on http://0.0.0.0:${CONFIG.port} (backend: ${getBackendMode()})`
-    );
+    log.info("server_started", `Listening on http://0.0.0.0:${CONFIG.port}`, {
+      backend: getBackendMode(),
+      liveModel: CONFIG.liveModel,
+      cmmsProvider: cmms.provider,
+    });
     void ragEngine.ensureEmbeddings();
   });
 }
 
 startServer().catch((err) => {
-  console.error("[Machine Doctor] Fatal startup error:", err);
+  log.error("server_fatal", errMessage(err));
   process.exit(1);
 });

@@ -1,6 +1,7 @@
 // Picks the CMMS from CMMS_PROVIDER (mock | maintainx). The voice agent's tools
 // only ever call `cmms` and never a vendor API directly.
 import fs from "fs";
+import { errMessage, log } from "../log.ts";
 import path from "path";
 import { store } from "../store.ts";
 import { MaintainXAdapter } from "./maintainx.ts";
@@ -22,7 +23,7 @@ function buildInner(provider: CmmsProviderName, mock: MockCmmsAdapter): CmmsAdap
   if (provider === "maintainx") {
     const apiKey = (process.env.MAINTAINX_API_KEY || "").trim();
     if (!apiKey) {
-      console.warn("[cmms] CMMS_PROVIDER=maintainx but MAINTAINX_API_KEY is empty; using mock CMMS.");
+      log.warn("cmms_config", "CMMS_PROVIDER=maintainx but MAINTAINX_API_KEY is empty; using mock CMMS.");
       return mock;
     }
     return new MaintainXAdapter({
@@ -72,18 +73,22 @@ export const cmms = new ResilientCmms(inner, {
         cmms_sync: "synced",
       });
     }
-    console.log(JSON.stringify({ cmms: "outbox_synced", key: wo.idempotencyKey, id: result.id }));
+    log.info("cmms_outbox_synced", `Queued work order synced as ${result.provider} #${result.id}`, { key: wo.idempotencyKey, cmmsId: result.id });
   },
   onLog: (e) => {
-    if (process.env.CMMS_LOG !== "off") console.log(JSON.stringify({ cmms: e.op, provider: e.provider, ms: e.ms, outcome: e.outcome, error: e.error }));
+    if (process.env.CMMS_LOG === "off") return;
+    const fields = { op: e.op, provider: e.provider, latencyMs: e.ms, outcome: e.outcome, error: e.error };
+    if (e.outcome === "error") log.error("cmms_call", `${e.provider}.${e.op} failed in ${e.ms} ms`, fields);
+    else if (e.outcome !== "ok") log.warn("cmms_call", `${e.provider}.${e.op} ${e.outcome} after ${e.ms} ms`, fields);
+    else log.info("cmms_call", `${e.provider}.${e.op} ${e.ms} ms`, fields);
   },
 });
 
 if (inner instanceof MaintainXAdapter) {
   inner
     .warmUp()
-    .then(() => console.log("[cmms] MaintainX catalog warmed up"))
-    .catch((e) => console.warn(`[cmms] MaintainX warm-up failed: ${(e as Error).message}`));
+    .then(() => log.info("cmms_warmup", "MaintainX catalog warmed up"))
+    .catch((e) => log.warn("cmms_warmup", `MaintainX warm-up failed: ${errMessage(e)}`));
 }
 
 if (cmms.provider !== "mock") {

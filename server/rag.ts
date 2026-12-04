@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { errMessage, log } from "./log.ts";
 import fs from "fs";
 import path from "path";
 import { CONFIG, getGenAI } from "./config.ts";
@@ -265,10 +266,7 @@ class RagEngine {
       this.saveCache();
       this.initialized = true;
     } catch (err) {
-      console.warn(
-        "[RAG] Embedding warm-up skipped or fell back to lexical scoring:",
-        err instanceof Error ? err.message : err
-      );
+      log.warn("rag_embedding_fallback", `Embedding warm-up skipped; lexical scoring in use: ${errMessage(err)}`);
     }
   }
 

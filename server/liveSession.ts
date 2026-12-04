@@ -1,4 +1,5 @@
 import { FunctionResponseScheduling, LiveServerMessage, Modality, Session } from "@google/genai";
+import { errMessage, log } from "./log.ts";
 import { WebSocket } from "ws";
 import {
   detectUnicodeLanguage,
@@ -24,7 +25,8 @@ interface ClientMessage {
     | "loto_toggle"
     | "stage_request"
     | "set_language"
-    | "document_context";
+    | "document_context"
+    | "audio_conditions";
   data?: string;
   mimeType?: string;
   note?: string;
@@ -37,6 +39,8 @@ interface ClientMessage {
   fileName?: string;
   machineId?: string;
   alarmCodes?: string[];
+  rnnoise?: boolean;
+  injectedNoise?: boolean;
 }
 
 export class LiveBridgeSession {
@@ -61,6 +65,10 @@ export class LiveBridgeSession {
   private speechEndSource: LatencySource | null = null;
   private firstAudioEmittedForTurn = false;
   private hadToolCallThisTurn = false;
+  /** Time spent inside our own tool code (RAG, CMMS) during the current turn. */
+  private toolMsThisTurn = 0;
+  /** Mic condition reported by the browser: RNNoise active? factory noise injected? */
+  private audioConditions: { rnnoise: boolean; injectedNoise: boolean } = { rnnoise: false, injectedNoise: false };
   private safetyTriggeredThisTurn = false;
   private lastSafetyInterventionAt = 0;
   private isSafetyOverrideTurn = false;
@@ -162,17 +170,17 @@ export class LiveBridgeSession {
             if (this.isClosing) return;
             const errMsg = err instanceof Error ? err.message : "Gemini Live connection error";
             if (useLangCode && !this.hasTriedLangFallback && !this.receivedFirstServerMessage) {
-              console.warn(`[LiveSession ${this.sessionId}] speechConfig.languageCode rejected (${errMsg}); retrying without languageCode.`);
+              log.warn("gemini_live_language_fallback", `speechConfig.languageCode rejected (${errMsg}); retrying without languageCode.`, { sessionId: this.sessionId });
               return;
             }
-            console.error(`[LiveSession ${this.sessionId}] Error:`, errMsg);
+            log.error("gemini_live_error", errMsg, { sessionId: this.sessionId });
             this.sendToClient({ type: "error", message: errMsg });
           },
           onclose: () => {
             if (this.isClosing || this.isReconnecting) return;
             if (useLangCode && !this.hasTriedLangFallback && !this.receivedFirstServerMessage) {
               this.hasTriedLangFallback = true;
-              console.warn(`[LiveSession ${this.sessionId}] Closed before setup with languageCode; retrying without languageCode.`);
+              log.warn("gemini_live_language_fallback", `Closed before setup with languageCode; retrying without languageCode.`, { sessionId: this.sessionId });
               void this.connectGeminiLive(false);
               return;
             }
@@ -196,11 +204,11 @@ export class LiveBridgeSession {
       const errMsg = err instanceof Error ? err.message : "Failed to connect to Gemini Live";
       if (includeSpeechLang && this.language !== "auto" && !this.hasTriedLangFallback) {
         this.hasTriedLangFallback = true;
-        console.warn(`[LiveSession ${this.sessionId}] Connect with languageCode failed (${errMsg}); falling back to unset languageCode.`);
+        log.warn("gemini_live_language_fallback", `Connect with languageCode failed (${errMsg}); falling back to unset languageCode.`, { sessionId: this.sessionId });
         await this.connectGeminiLive(false);
         return;
       }
-      console.error(`[LiveSession ${this.sessionId}] Connect failed:`, errMsg);
+      log.error("gemini_live_connect_failed", errMsg, { sessionId: this.sessionId, model: CONFIG.liveModel });
       this.sendToClient({ type: "error", message: errMsg });
       this.close(1011, errMsg.slice(0, 120));
     }
@@ -506,8 +514,21 @@ export class LiveBridgeSession {
               this.sessionId,
               replyLatencyMs,
               this.hadToolCallThisTurn,
-              source
+              source,
+              { ...this.audioConditions, toolMs: this.toolMsThisTurn }
             );
+            log.info("turn_latency", `Reply in ${sample.replyLatencyMs} ms (${sample.noise})`, {
+              sessionId: this.sessionId,
+              replyLatencyMs: sample.replyLatencyMs,
+              toolMs: sample.toolMs,
+              modelMs: Math.max(0, sample.replyLatencyMs - (sample.toolMs ?? 0)),
+              hadToolCall: this.hadToolCallThisTurn,
+              latencySource: source,
+              noise: sample.noise,
+              language: this.language,
+              model: CONFIG.liveModel,
+              underOneSecond: sample.replyLatencyMs < 1000,
+            });
             const sessionMetrics = metricsBus.getSession(this.sessionId);
             this.sendToClient({
               type: "latency",
@@ -590,6 +611,7 @@ export class LiveBridgeSession {
       if (hasAgentOutput) {
         this.firstAudioEmittedForTurn = false;
         this.hadToolCallThisTurn = false;
+        this.toolMsThisTurn = 0;
         this.safetyTriggeredThisTurn = false;
         this.isSafetyOverrideTurn = false;
         this.pendingPhotoTurn = false;
@@ -620,6 +642,7 @@ export class LiveBridgeSession {
         }
         if (args.alarm_code) this.alarmCode = String(args.alarm_code);
 
+        const toolStart = Date.now();
         const result = await executeToolCall(this.sessionId, this.guard, name, args, {
           onCitation: (citations) => {
             this.sendToClient({ type: "citations", citations });
@@ -661,6 +684,7 @@ export class LiveBridgeSession {
           },
         });
 
+        this.toolMsThisTurn += Date.now() - toolStart;
         functionResponses.push({
           id: fc.id,
           name,
@@ -674,7 +698,7 @@ export class LiveBridgeSession {
       try {
         this.session.sendToolResponse({ functionResponses });
       } catch (err) {
-        console.error(`[LiveSession ${this.sessionId}] sendToolResponse failed:`, err);
+        log.error("tool_response_failed", errMessage(err), { sessionId: this.sessionId });
       }
     }
 
@@ -723,6 +747,12 @@ export class LiveBridgeSession {
         if (msg.type === "audio" && msg.data && this.session) {
           this.session.sendRealtimeInput({
             audio: { data: msg.data, mimeType: "audio/pcm;rate=16000" },
+          });
+        } else if (msg.type === "audio_conditions") {
+          this.audioConditions = { rnnoise: Boolean(msg.rnnoise), injectedNoise: Boolean(msg.injectedNoise) };
+          log.info("audio_conditions", `RNNoise ${msg.rnnoise ? "on" : "off"}, factory noise ${msg.injectedNoise ? "on" : "off"}`, {
+            sessionId: this.sessionId,
+            ...this.audioConditions,
           });
         } else if (msg.type === "speech_end") {
           this.lastUserSpeechEndAt = Date.now();
@@ -858,7 +888,7 @@ export class LiveBridgeSession {
           this.injectStageCard(msg.stage);
         }
       } catch (err) {
-        console.error(`[LiveSession ${this.sessionId}] Invalid client msg:`, err);
+        log.warn("invalid_client_message", errMessage(err), { sessionId: this.sessionId });
       }
     });
 
