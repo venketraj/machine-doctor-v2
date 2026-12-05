@@ -51,3 +51,17 @@ describe("Demo call flow (VMC-2, alarm 2001)", () => {
     expect(String(r.status)).not.toBe("created");
   });
 });
+
+describe("LOTO cannot be bypassed with an 'escalated:' prefix", () => {
+  it("refuses an escalated work order before LOTO unless a manual search really missed", async () => {
+    const guard = new SessionGuard();
+    const sid = `esc-${Date.now()}`;
+    const wo = { machine_id: "VMC-2", fault_summary: "escalated: VMC-2 alarm 2001 fan not spinning", priority: "high", user_confirmed: false };
+    const blocked = await executeToolCall(sid, guard, "create_maintenance_work_order", wo);
+    expect(String(blocked.status)).toBe("loto_required");
+
+    await executeToolCall(sid, guard, "search_machine_manuals", { query: "best coolant brand", machine_id: "VMC-2" });
+    const allowed = await executeToolCall(sid, guard, "create_maintenance_work_order", wo);
+    expect(allowed.status).toBe("needs_confirmation");
+  });
+});

@@ -12,7 +12,7 @@ import { CmmsAdapter, CmmsProviderName } from "./types.ts";
 export * from "./types.ts";
 export { ResilientCmms } from "./resilient.ts";
 
-const OUTBOX_FILE = path.resolve(process.cwd(), "data/runtime/cmms_outbox.json");
+const OUTBOX_FILE = path.resolve(process.env.MD_RUNTIME_DIR || path.join(process.cwd(), "data/runtime"), "cmms_outbox.json");
 
 export function cmmsProviderFromEnv(): CmmsProviderName {
   const v = (process.env.CMMS_PROVIDER || "mock").trim().toLowerCase();

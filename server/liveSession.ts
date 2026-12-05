@@ -405,8 +405,16 @@ export class LiveBridgeSession {
     if (serverContent?.interrupted) {
       this.guard.resetTurnToolLoop();
       this.firstAudioEmittedForTurn = false;
-      this.lastUserSpeechEndAt = null;
-      this.speechEndSource = null;
+      // The interruption is usually caused by the turn that just started (typed text or client VAD
+      // speech_end): keep its start time, or that turn's latency is never recorded.
+      const freshTurnStart =
+        this.lastUserSpeechEndAt !== null &&
+        (this.speechEndSource === "text" || this.speechEndSource === "client_vad") &&
+        Date.now() - this.lastUserSpeechEndAt < 5000;
+      if (!freshTurnStart) {
+        this.lastUserSpeechEndAt = null;
+        this.speechEndSource = null;
+      }
       this.safetyTriggeredThisTurn = false;
       this.outputTranscriptBuffer = "";
       this.sendToClient({ type: "interrupted" });

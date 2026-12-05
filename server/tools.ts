@@ -167,6 +167,7 @@ export async function executeToolCall(
       const res = await ragEngine.search(query, machineId, alarmCode, 3);
       if (res.status === "no_match" || res.hits.length === 0) {
         status = "no_match";
+        guard.escalationPending = true;
         summary = `No manual match for "${query.slice(0, 48)}"`;
         const esc = store.recordEscalation({
           session_id: sessionId,
@@ -276,6 +277,7 @@ export async function executeToolCall(
         const priority = (args.priority as "low" | "medium" | "high" | "emergency_stop") || "medium";
 
         // Same session + same confirmed arguments = same key, so a retry never duplicates.
+        guard.escalationPending = false;
         const idempotencyKey = `md-${sessionId}-${hashToolArgs(args)}`;
         const wo = store.createWorkOrder({
           machine_id: machineId,

@@ -87,7 +87,7 @@ export class Store {
   private runtimeDir: string;
 
   constructor(runtimeDir?: string) {
-    this.runtimeDir = runtimeDir ?? path.resolve(process.cwd(), "data/runtime");
+    this.runtimeDir = runtimeDir ?? path.resolve(process.env.MD_RUNTIME_DIR || path.join(process.cwd(), "data/runtime"));
     this.seedFromDisk();
     this.loadRuntimeState();
   }

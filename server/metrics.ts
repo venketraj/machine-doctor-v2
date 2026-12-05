@@ -60,7 +60,7 @@ function percentile(sorted: number[], p: number): number {
 class MetricsBus extends EventEmitter {
   private latencies: TurnLatencySample[] = [];
   private sessions = new Map<string, SessionSummary>();
-  private runtimeFile = path.resolve(process.cwd(), "data/runtime/metrics.json");
+  private runtimeFile = path.resolve(process.env.MD_RUNTIME_DIR || path.join(process.cwd(), "data/runtime"), "metrics.json");
 
   constructor() {
     super();

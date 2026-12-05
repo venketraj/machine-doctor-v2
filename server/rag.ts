@@ -108,7 +108,8 @@ function lexicalScore(query: string, chunk: ManualChunk): number {
 class RagEngine {
   private chunks: ManualChunk[] = [];
   private cachePath = path.resolve(process.cwd(), ".cache/embeddings.json");
-  private uploadedChunksPath = path.resolve(process.cwd(), "data/runtime/uploaded_chunks.json");
+  private queryEmbeddingCache = new Map<string, number[]>();
+  private uploadedChunksPath = path.resolve(process.env.MD_RUNTIME_DIR || path.join(process.cwd(), "data/runtime"), "uploaded_chunks.json");
   private embeddingCache: Record<string, number[]> = {};
   private initialized = false;
 
@@ -431,20 +432,34 @@ class RagEngine {
     let queryVec: number[] | null = null;
     let usedEmbeddings = false;
 
-    if (process.env.GEMINI_API_KEY && this.chunks.some((c) => c.embedding?.length)) {
-      try {
-        const ai = getGenAI();
-        const res = await ai.models.embedContent({
-          model: CONFIG.embedModel,
-          contents: query,
-        });
-        const vec = res.embeddings?.[0]?.values;
-        if (vec && vec.length > 0) {
-          queryVec = vec;
-          usedEmbeddings = true;
+    // Latency: an exact alarm code already pins the right pages (alarm boost + lexical), so skip the
+    // ~300-400 ms embedding round trip for those queries; other queries reuse cached embeddings.
+    const alarmCodeKnown =
+      Boolean(normAlarm && this.chunks.some((c) => c.alarm_codes.includes(normAlarm))) ||
+      this.chunks.some((c) => c.alarm_codes.some((code) => query.includes(code)));
+    if (!alarmCodeKnown && process.env.GEMINI_API_KEY && this.chunks.some((c) => c.embedding?.length)) {
+      const cacheKey = query.trim().toLowerCase();
+      const cached = this.queryEmbeddingCache.get(cacheKey);
+      if (cached) {
+        queryVec = cached;
+        usedEmbeddings = true;
+      } else {
+        try {
+          const ai = getGenAI();
+          const res = await ai.models.embedContent({
+            model: CONFIG.embedModel,
+            contents: query,
+          });
+          const vec = res.embeddings?.[0]?.values;
+          if (vec && vec.length > 0) {
+            queryVec = vec;
+            usedEmbeddings = true;
+            if (this.queryEmbeddingCache.size > 200) this.queryEmbeddingCache.clear();
+            this.queryEmbeddingCache.set(cacheKey, vec);
+          }
+        } catch {
+          // Fallback to lexical scoring
         }
-      } catch {
-        // Fallback to lexical scoring
       }
     }
 

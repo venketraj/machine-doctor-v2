@@ -188,7 +188,9 @@ describe("SessionGuard & Intent Matchers", () => {
     });
     expect(emgSecond.allowed).toBe(true);
 
-    // 3. Allowed for "escalated:" notification WO without LOTO after read-back + yes
+    // 3. Allowed for "escalated:" notification WO without LOTO after read-back + yes,
+    //    but only after a real manual miss (search_machine_manuals no_match sets escalationPending)
+    guard.escalationPending = true;
     const escFirst = guard.validateWriteTool("create_maintenance_work_order", {
       machine_id: "VMC-2",
       fault_summary: "escalated: no manual match for coolant brand",
